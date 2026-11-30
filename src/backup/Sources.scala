@@ -1,5 +1,6 @@
 package backup
 
+import cats.effect.IO
 import java.nio.file.{Files, Paths}
 import scala.util.control.NonFatal
 
@@ -12,13 +13,12 @@ case class Source(
     lastBackup: Option[String] = None,
     removed: Boolean = false
 ):
-  def available: Boolean =
-    try
-      val source = Paths.get(path)
-      Files.exists(source) && Files.isReadable(source)
+  def available: IO[Boolean] = IO.blocking {
+    try Files.isReadable(Paths.get(path))
     catch case NonFatal(_) => false
+  }
 
-  def status: String = if available then "доступен" else "недоступен"
+  def status: IO[String] = available.map(readable => if readable then "доступен" else "недоступен")
 
 object Source:
   def toJson(source: Source): ujson.Value =
@@ -32,23 +32,16 @@ object Source:
     json
 
   def fromJson(value: ujson.Value): Source =
-    val path = value("path").str
-    val includeSubdirs = value("includeSubdirs").bool
-    val exclusionValues = value("exclusions").arr.toList
-    val exclusions = exclusionValues.map(item => item.str)
-    val enabled = value("enabled").bool
-    val lastBackup = ModelJson.readOptionalText(value("lastBackup"))
-    val removed = value("removed").bool
     Source(
-      path = path,
-      includeSubdirs = includeSubdirs,
-      exclusions = exclusions,
-      enabled = enabled,
-      lastBackup = lastBackup,
-      removed = removed
+      path = value("path").str,
+      includeSubdirs = value("includeSubdirs").bool,
+      exclusions = ModelJson.readStrings(value("exclusions")),
+      enabled = value("enabled").bool,
+      lastBackup = ModelJson.readOptionalText(value("lastBackup")),
+      removed = value("removed").bool
     )
 
-  def validate(source: Source): Either[AppError, Source] =
+  def validate(source: Source): IO[Either[AppError, Source]] = IO.blocking {
     if source.path.trim.isEmpty then Left(AppError.InvalidInput("Путь источника не указан"))
     else
       val invalidPattern = source.exclusions.find(pattern => !Glob.isValidPattern(pattern))
@@ -60,3 +53,4 @@ object Source:
             if !Files.exists(path) then Left(AppError.SourceMissing(path.toString))
             else Right(source.copy(path = path.toString))
           catch case NonFatal(_) => Left(AppError.InvalidPath("Не удалось проверить путь источника"))
+  }

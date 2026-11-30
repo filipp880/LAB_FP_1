@@ -1,12 +1,18 @@
 package backup
 
-import java.nio.file.Files
+import cats.effect.{IO, IOApp}
 
-@main def backupApp(): Unit =
-  val configPath = Config.defaultPath
-  val initialized =
-    if Files.notExists(configPath) then Config.save(configPath, Config.Default)
-    else Right(())
-  initialized.flatMap(_ => Config.load(configPath)) match
-    case Left(error) => Console.err.println(error.message)
-    case Right(config) => new Menu(config).run()
+object backupApp extends IOApp.Simple:
+  // Cats Effect запускает действие, которое возвращает run.
+  def run: IO[Unit] =
+    Config.load(Config.defaultPath).flatMap {
+      case Right(config) => Menu.run(config)
+      case Left(AppError.FileMissing(_)) => firstRun()
+      case Left(error) => IO.blocking(Console.err.println(error.message))
+    }
+
+  private def firstRun(): IO[Unit] =
+    Config.save(Config.defaultPath, Config.Default).flatMap {
+      case Right(_) => Menu.run(Config.Default)
+      case Left(error) => IO.blocking(Console.err.println(error.message))
+    }

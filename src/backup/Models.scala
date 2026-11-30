@@ -1,7 +1,6 @@
 package backup
 
 import java.nio.file.Path
-import scala.collection.mutable.ArrayBuffer
 import scala.util.control.NonFatal
 
 object ModelJson:
@@ -11,6 +10,9 @@ object ModelJson:
 
   def readOptionalText(value: ujson.Value): Option[String] =
     if value == ujson.Null then None else Some(value.str)
+
+  def readStrings(array: ujson.Value): List[String] =
+    array.arr.toList.map(item => item.str)
 
 // hash = None — маркер удаления в снимке.
 case class FileRef(hash: Option[String], size: Long)
@@ -41,13 +43,8 @@ case class StorageMeta(
     cipher: String = "AES/GCM/NoPadding"
 ):
   def lastVersion: Option[VersionInfo] =
-    var latest: Option[VersionInfo] = None
-    for version <- versions do
-      latest match
-        case None => latest = Some(version)
-        case Some(saved) =>
-          if version.number > saved.number then latest = Some(version)
-    latest
+    // При пустой истории результат None, иначе берём версию с самым большим номером.
+    versions.maxByOption(version => version.number)
 
 object StorageMeta:
   private def versionToJson(version: VersionInfo): ujson.Value =
@@ -57,12 +54,12 @@ object StorageMeta:
       record("hash") = ModelJson.optionalText(file.hash)
       record("size") = ujson.Num(file.size.toDouble)
       snapshot(path) = record
-    val renamed = version.renamed.map { case (from, to) =>
+    val renamed = ujson.Arr()
+    for (from, to) <- version.renamed do
       val pair = ujson.Obj()
       pair("from") = from
       pair("to") = to
-      pair
-    }
+      renamed.value += pair
     val json = ujson.Obj()
     json("number") = version.number
     json("timestamp") = version.timestamp
@@ -71,7 +68,7 @@ object StorageMeta:
     json("added") = ujson.Arr.from(version.added)
     json("modified") = ujson.Arr.from(version.modified)
     json("deleted") = ujson.Arr.from(version.deleted)
-    json("renamed") = ujson.Arr.from(renamed)
+    json("renamed") = renamed
     json("bytes") = ujson.Num(version.bytes.toDouble)
     json("snapshot") = snapshot
     json
@@ -86,27 +83,16 @@ object StorageMeta:
     val renamed = renamedValues.map { pair =>
       (pair("from").str, pair("to").str)
     }
-    val addedValues = value("added").arr.toList
-    val added = addedValues.map(item => item.str)
-    val modifiedValues = value("modified").arr.toList
-    val modified = modifiedValues.map(item => item.str)
-    val deletedValues = value("deleted").arr.toList
-    val deleted = deletedValues.map(item => item.str)
-    val number = value("number").num.toInt
-    val timestamp = value("timestamp").str
-    val comment = ModelJson.readOptionalText(value("comment"))
-    val result = value("result").str
-    val bytes = value("bytes").num.toLong
     VersionInfo(
-      number = number,
-      timestamp = timestamp,
-      comment = comment,
-      result = result,
-      added = added,
-      modified = modified,
-      deleted = deleted,
+      number = value("number").num.toInt,
+      timestamp = value("timestamp").str,
+      comment = ModelJson.readOptionalText(value("comment")),
+      result = value("result").str,
+      added = ModelJson.readStrings(value("added")),
+      modified = ModelJson.readStrings(value("modified")),
+      deleted = ModelJson.readStrings(value("deleted")),
       renamed = renamed,
-      bytes = bytes,
+      bytes = value("bytes").num.toLong,
       snapshot = snapshot
     )
 
@@ -125,52 +111,41 @@ object StorageMeta:
     json("cipher") = meta.cipher
     json
 
-  // Читаем и проверяем метаданные единственного поддерживаемого формата.
+  private def validVersion(version: VersionInfo): Boolean =
+    val validFiles = version.snapshot.values.forall { file =>
+      file.size >= 0 && !file.hash.contains("")
+    }
+    version.number >= 1 && version.bytes >= 0 && validFiles
+
+  private def validMetadata(meta: StorageMeta): Boolean =
+    if meta.name.trim.isEmpty || meta.created.isEmpty then return false
+
+    if meta.encrypted then
+      if meta.keyCheck.isEmpty || meta.keyCheck.contains("") then return false
+      if meta.cipher != "AES/GCM/NoPadding" then return false
+
+    val versionNumbers = meta.versions.map(version => version.number)
+    if versionNumbers.distinct.size != versionNumbers.size then return false
+    meta.versions.forall(validVersion)
+
   def fromJson(value: ujson.Value, path: Path): Either[AppError, StorageMeta] =
     try
       val format = value("format").num
       if format != 2 then Left(AppError.DamagedStorage("Поддерживается только формат 2"))
       else
-        val name = value("name").str
-        val created = value("created").str
         val encrypted = value("encrypted").bool
-        val keyCheck = if encrypted then ModelJson.readOptionalText(value("keyCheck")) else None
-        val sourceValues = value("sources").arr.toList
-        val sources = sourceValues.map(source => Source.fromJson(source))
-        val versionValues = value("versions").arr.toList
-        val versions = versionValues.map(version => versionFromJson(version))
-        val cipher = value("cipher").str
-        var invalidMetadata = false
-        if name.trim.isEmpty then invalidMetadata = true
-        if created.isEmpty then invalidMetadata = true
-        val seenNumbers = ArrayBuffer.empty[Int]
-        for version <- versions do
-          if version.number < 1 then invalidMetadata = true
-          if version.bytes < 0 then invalidMetadata = true
-          if seenNumbers.contains(version.number) then invalidMetadata = true
-          seenNumbers += version.number
-          for (_, file) <- version.snapshot do
-            val emptyHash = file.hash.exists(hash => hash.isEmpty)
-            if file.size < 0 then invalidMetadata = true
-            if emptyHash then invalidMetadata = true
-        if encrypted then
-          val hasKey = keyCheck.exists(key => key.nonEmpty)
-          if !hasKey then invalidMetadata = true
-          if cipher != "AES/GCM/NoPadding" then invalidMetadata = true
-        if invalidMetadata then
-          Left(AppError.DamagedStorage("Некорректные метаданные"))
-        else
-          val meta = StorageMeta(
-            name = name,
-            containerPath = path,
-            encrypted = encrypted,
-            keyCheck = keyCheck,
-            created = created,
-            sources = sources,
-            versions = versions,
-            cipher = cipher
-          )
-          Right(meta)
+        val meta = StorageMeta(
+          name = value("name").str,
+          containerPath = path,
+          encrypted = encrypted,
+          keyCheck = if encrypted then ModelJson.readOptionalText(value("keyCheck")) else None,
+          created = value("created").str,
+          sources = value("sources").arr.toList.map(Source.fromJson),
+          versions = value("versions").arr.toList.map(versionFromJson),
+          cipher = value("cipher").str
+        )
+        if validMetadata(meta) then Right(meta)
+        else Left(AppError.DamagedStorage("Некорректные метаданные"))
     catch case NonFatal(_) => Left(AppError.DamagedStorage("Некорректный JSON хранилища"))
 
 case class WalkedFile(rel: String, size: Long, mtime: Long, hash: String)
@@ -186,17 +161,13 @@ case class ChangeReport(
     scannedCount: Int
 ):
   def totalNewBytes: Long =
-    val newBytes = newFiles.map(file => file.size).sum
-    val modifiedBytes = changed.map { case (_, file) => file.size }.sum
-    newBytes + modifiedBytes
+    var bytes = 0L
+    for file <- newFiles do bytes += file.size
+    for (_, newFile) <- changed do bytes += newFile.size
+    bytes
   def isEmpty: Boolean =
-    if newFiles.nonEmpty then return false
-    if changed.nonEmpty then return false
-    if deleted.nonEmpty then return false
-    if renamed.nonEmpty then return false
-    if unreadable.nonEmpty then return false
-    if unavailableSources.nonEmpty then return false
-    true
+    newFiles.isEmpty && changed.isEmpty && deleted.isEmpty && renamed.isEmpty &&
+      unreadable.isEmpty && unavailableSources.isEmpty
 
 case class ScanPlan(
     report: ChangeReport,

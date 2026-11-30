@@ -18,32 +18,37 @@ object Command:
       case Some(number) if number > 0 => Some(number)
       case _ => None
 
-  // Синтаксический разбор ввода с формированием типизированной команды.
+  private def menuCommand(name: String): Either[AppError, Command] =
+    name match
+      case "1"  | "create"   => Right(Create)
+      case "2"  | "open"     => Right(Open)
+      case "3"  | "info"     => Right(Info)
+      case "4"  | "sources"  => Right(Sources(SourceAction.Menu))
+      case "5"  | "scan"     => Right(Scan)
+      case "6"  | "backup"   => Right(Backup(None))
+      case "7"  | "versions" => Right(Versions)
+      case "8"  | "restore"  => Right(Restore(None))
+      case "9"  | "verify"   => Right(Verify)
+      case "10" | "reload"   => Right(Reload)
+      case "11" | "help" | "" => Right(Help)
+      case "0"  | "exit"     => Right(Exit)
+      case _ => Left(AppError.UnknownCommand)
+
+  private def number(text: String): Either[AppError, Int] =
+    positiveInt(text) match
+      case Some(value) => Right(value)
+      case None => Left(AppError.InvalidInput("Нужен положительный целый номер"))
+
   def parse(line: String): Either[AppError, Command] =
-    def number(text: String): Either[AppError, Int] =
-      positiveInt(text) match
-        case Some(value) => Right(value)
-        case None => Left(AppError.InvalidInput("Нужен положительный целый номер"))
-    line.trim.split("\\s+").toList match
-      case ("11" | "help" | "") :: Nil => Right(Help)
-      case ("1" | "create") :: Nil => Right(Create)
-      case ("2" | "open") :: Nil => Right(Open)
-      case ("3" | "info") :: Nil => Right(Info)
-      case ("5" | "scan") :: Nil => Right(Scan)
-      case ("7" | "versions") :: Nil => Right(Versions)
-      case ("9" | "verify") :: Nil => Right(Verify)
-      case ("10" | "reload") :: Nil => Right(Reload)
-      case "exit" :: Nil | "0" :: Nil => Right(Exit)
-      case "6" :: Nil => Right(Backup(None))
-      case "backup" :: Nil => Right(Backup(None))
-      case "backup" :: words => Right(Backup(Some(words.mkString(" "))))
-      case ("8" | "restore") :: Nil => Right(Restore(None))
-      case "restore" :: n :: Nil => number(n).map(n => Restore(Some(n)))
-      case ("4" | "sources") :: Nil => Right(Sources(SourceAction.Menu))
-      case "sources" :: "list" :: Nil => Right(Sources(SourceAction.ListAll))
-      case "sources" :: "add" :: Nil => Right(Sources(SourceAction.Add))
-      case "sources" :: "edit" :: n :: Nil => number(n).map(n => Sources(SourceAction.Edit(n)))
-      case "sources" :: "remove" :: n :: Nil => number(n).map(n => Sources(SourceAction.Remove(n)))
-      case "sources" :: "enable" :: n :: Nil => number(n).map(n => Sources(SourceAction.SetEnabled(n, true)))
-      case "sources" :: "disable" :: n :: Nil => number(n).map(n => Sources(SourceAction.SetEnabled(n, false)))
+    val words = line.trim.split("\\s+").toList
+    words match
+      case List(name) => menuCommand(name)
+      case List("restore", text) => number(text).map(n => Restore(Some(n)))
+      case List("sources", "list") => Right(Sources(SourceAction.ListAll))
+      case List("sources", "add") => Right(Sources(SourceAction.Add))
+      case List("sources", "edit", text) => number(text).map(n => Sources(SourceAction.Edit(n)))
+      case List("sources", "remove", text) => number(text).map(n => Sources(SourceAction.Remove(n)))
+      case List("sources", "enable", text) => number(text).map(n => Sources(SourceAction.SetEnabled(n, true)))
+      case List("sources", "disable", text) => number(text).map(n => Sources(SourceAction.SetEnabled(n, false)))
+      case "backup" :: commentWords => Right(Backup(Some(commentWords.mkString(" "))))
       case _ => Left(AppError.UnknownCommand)

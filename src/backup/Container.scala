@@ -1,387 +1,419 @@
 package backup
 
+import cats.effect.IO
+import cats.syntax.all.*
 import java.nio.file.{Files, Path, Paths, StandardCopyOption}
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.zip.ZipFile
-import scala.collection.mutable.ArrayBuffer
-import scala.util.control.NonFatal
+import scala.collection.mutable.ListBuffer
 
 case class VerifyResult(ok: Int, damaged: List[String], missing: List[String])
 case class RestoreResult(restored: Int, skipped: Int, problems: List[AppError])
 
 object Container:
-  def now(): String =
-    val time = LocalDateTime.now()
-    val format = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-    time.format(format)
+  def now(): IO[String] =
+    IO.delay {
+      val time = LocalDateTime.now()
+      val format = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+      time.format(format)
+    }
 
-  def readMeta(path: Path): Either[AppError, StorageMeta] = ContainerFile.readMeta(path)
+  def readMeta(path: Path): IO[Either[AppError, StorageMeta]] = ContainerFile.readMeta(path)
 
   private def keyFor(meta: StorageMeta, key: Option[String]): Either[AppError, Option[String]] =
     if !meta.encrypted then Right(None)
     else key match
       case None => Left(AppError.KeyRequired)
-      case Some("") => Left(AppError.KeyRequired)
       case Some(value) =>
-        if meta.keyCheck.contains(Crypto.keyCheck(value, meta.name)) then Right(Some(value))
+        if value.isEmpty then Left(AppError.KeyRequired)
+        else if meta.keyCheck.contains(Crypto.keyCheck(value, meta.name)) then Right(Some(value))
         else Left(AppError.WrongKey)
 
-  def open(path: Path, key: Option[String]): Either[AppError, StorageMeta] =
-    readMeta(path).flatMap { meta =>
-      keyFor(meta, key).map(_ => meta)
+  def open(path: Path, key: Option[String]): IO[Either[AppError, StorageMeta]] =
+    readMeta(path).map {
+      case Left(error) => Left(error)
+      case Right(meta) =>
+        keyFor(meta, key) match
+          case Left(error) => Left(error)
+          case Right(_) => Right(meta)
     }
 
-  def create(
-      path: Path,
-      name: String,
-      encrypted: Boolean,
-      key: Option[String],
-      sources: List[Source]
-  ): Either[AppError, StorageMeta] =
-    if Files.exists(path) then
-      return Left(AppError.FileExists(path.toString))
+  def create(path: Path, name: String, encrypted: Boolean, key: Option[String],
+             sources: List[Source]): IO[Either[AppError, StorageMeta]] =
+    IO.blocking(Files.exists(path)).flatMap { exists =>
+      if exists then IO.pure(Left(AppError.FileExists(path.toString)))
+      else if name.trim.isEmpty then IO.pure(Left(AppError.InvalidInput("Название хранилища пустое")))
+      else if encrypted && (key.isEmpty || key.contains("")) then IO.pure(Left(AppError.KeyRequired))
+      else for
+        timestamp <- now()
+        meta = StorageMeta(
+          name = name, containerPath = path, encrypted = encrypted,
+          keyCheck = if encrypted then key.map(value => Crypto.keyCheck(value, name)) else None,
+          created = timestamp, sources = sources, versions = Nil
+        )
+        written <- ContainerFile.write(meta, Map.empty, key = None, replacing = false)
+      yield written.map(_ => meta)
+    }
 
-    if name.trim.isEmpty then
-      return Left(AppError.InvalidInput("Название хранилища пустое"))
-
-    var keyCheck: Option[String] = None
-    if encrypted then
-      key match
-        case None => return Left(AppError.KeyRequired)
-        case Some(value) =>
-          if value.isEmpty then
-            return Left(AppError.KeyRequired)
-          keyCheck = Some(Crypto.keyCheck(value, name))
-
-    val meta = StorageMeta(
-      name = name,
-      containerPath = path,
-      encrypted = encrypted,
-      keyCheck = keyCheck,
-      created = now(),
-      sources = sources,
-      versions = List.empty[VersionInfo]
-    )
-    val fileContents = Map.empty[String, Array[Byte]]
-    val writeResult = ContainerFile.write(meta, fileContents, key = None, replacing = false)
-    writeResult.map(result => meta)
-
-  def save(meta: StorageMeta, key: Option[String]): Either[AppError, Unit] =
-    if Files.notExists(meta.containerPath) then Left(AppError.FileMissing(meta.containerPath.toString))
-    else keyFor(meta, key).flatMap(value => ContainerFile.write(meta, Map.empty, value, true))
-
-  // Идём от последней версии назад и собираем разные хеши одного файла.
-  private def latestHashes(path: String, versions: List[VersionInfo], maximum: Int): List[String] =
-    val hashes = ArrayBuffer.empty[String]
-    var index = versions.length - 1
-    while index >= 0 && hashes.length < maximum do
-      val file = versions(index).snapshot.get(path)
-      val hash = file.flatMap(record => record.hash)
-      hash match
-        case Some(value) =>
-          if !hashes.contains(value) then hashes += value
-        case None => ()
-      index -= 1
-    hashes.toList
+  def save(meta: StorageMeta, key: Option[String]): IO[Either[AppError, Unit]] =
+    IO.blocking(Files.notExists(meta.containerPath)).flatMap { missing =>
+      if missing then IO.pure(Left(AppError.FileMissing(meta.containerPath.toString)))
+      else keyFor(meta, key) match
+        case Left(error) => IO.pure(Left(error))
+        case Right(verifiedKey) => ContainerFile.write(meta, Map.empty, verifiedKey, replacing = true)
+    }
 
   private def retain(meta: StorageMeta, maximum: Int): StorageMeta =
-    val versions = meta.versions.map { version =>
-      val snapshot = version.snapshot.filter { case (path, ref) =>
-        ref.hash match
-          case None => true
+    // Идём от новых версий к старым и оставляем до maximum разных хешей для каждого пути.
+    var keep = Map.empty[String, Set[String]]
+    for version <- meta.versions.reverse do
+      for (path, record) <- version.snapshot do
+        record.hash match
+          case None => ()
           case Some(hash) =>
-            val allowed = latestHashes(path, meta.versions, maximum)
-            allowed.contains(hash)
-      }
-      val result =
-        if snapshot.size < version.snapshot.size then "partial: старые данные удалены по лимиту"
-        else version.result
-      version.copy(snapshot = snapshot, result = result)
-    }
-    meta.copy(versions = versions)
+            val hashes = keep.getOrElse(path, Set.empty[String])
+            if hashes.size < maximum then keep = keep.updated(path, hashes + hash)
 
-  private def readSource(meta: StorageMeta, cfg: Config, file: WalkedFile): Either[AppError, Array[Byte]] =
-    Scanner.resolveRel(meta, file.rel) match
-      case None => Left(AppError.FileChanged(file.rel))
+    val versions = ListBuffer.empty[VersionInfo]
+    for version <- meta.versions do
+      var snapshot = version.snapshot
+      for (path, record) <- version.snapshot do
+        record.hash match
+          case None => ()
+          case Some(hash) =>
+            if !keep(path).contains(hash) then snapshot = snapshot - path
+      var result = version.result
+      if snapshot.size < version.snapshot.size then result = "partial: старые данные удалены по лимиту"
+      versions += version.copy(snapshot = snapshot, result = result)
+    meta.copy(versions = versions.toList)
+
+  private def readSource(meta: StorageMeta, cfg: Config, file: WalkedFile): IO[Either[AppError, Array[Byte]]] =
+    Scanner.resolveRel(meta, file.rel).flatMap {
+      case None => IO.pure(Left(AppError.FileChanged(file.rel)))
       case Some(path) =>
-        try
+        IO.blocking {
           val protectedPaths = List(Paths.get(cfg.keyDirectory), Paths.get(cfg.logFile), Config.defaultPath, meta.containerPath)
           val absolutePath = path.toAbsolutePath.normalize
-          val protectedFile = protectedPaths.exists { item =>
-            val protectedPath = item.toAbsolutePath.normalize
-            absolutePath.startsWith(protectedPath)
-          }
-          if protectedFile then Left(AppError.InvalidInput("Служебные файлы и ключи не включаются в резервную копию"))
+          var protectedFile = false
+          for root <- protectedPaths do
+            if absolutePath.startsWith(root.toAbsolutePath.normalize) then protectedFile = true
+          if protectedFile then
+            Left(AppError.InvalidInput("Служебные файлы и ключи не включаются в резервную копию"))
           else
             val sizeBefore = Files.size(path)
             val timeBefore = Files.getLastModifiedTime(path).toMillis
             val bytes = Files.readAllBytes(path)
             val sizeAfter = Files.size(path)
             val timeAfter = Files.getLastModifiedTime(path).toMillis
-            Crypto.hash(cfg.hashAlgorithm, bytes).flatMap { hash =>
-              var changed = false
-              if sizeBefore != sizeAfter then changed = true
-              if timeBefore != timeAfter then changed = true
-              if sizeAfter != file.size then changed = true
-              if timeAfter != file.mtime then changed = true
-              if hash != file.hash then changed = true
-              if changed then Left(AppError.FileChanged(path.toString))
-              else Right(bytes)
-            }
-        catch case NonFatal(_) => Left(AppError.ReadFailed(path.toString))
+            Crypto.hash(cfg.hashAlgorithm, bytes) match
+              case Left(error) => Left(error)
+              case Right(hash) =>
+                val stableRead = sizeBefore == sizeAfter && timeBefore == timeAfter
+                val matchesScan = sizeAfter == file.size && timeAfter == file.mtime && hash == file.hash
+                if stableRead && matchesScan then Right(bytes)
+                else Left(AppError.FileChanged(path.toString))
+        }.handleError(_ => Left(AppError.ReadFailed(path.toString)))
+    }
 
-  private def checkDeletion(meta: StorageMeta, record: LastRecord): Either[AppError, LastRecord] =
-    val source = record.srcIndex.flatMap(index => meta.sources.lift(index))
-    source match
-      case None => Left(AppError.FileChanged(record.rel))
-      case Some(value) if !value.available => Left(AppError.SourceMissing(value.path))
-      case Some(_) =>
-        Scanner.resolveRel(meta, record.rel) match
-          case None => Left(AppError.FileChanged(record.rel))
-          case Some(path) =>
-            if Files.notExists(path) then Right(record)
-            else if Files.isDirectory(path) then Right(record)
-            else Left(AppError.FileChanged(record.rel))
+  private def checkDeletion(meta: StorageMeta, record: LastRecord): IO[Either[AppError, LastRecord]] =
+    val changed = Left(AppError.FileChanged(record.rel))
+    val sourceForRecord = record.srcIndex.flatMap(index => meta.sources.lift(index))
+    sourceForRecord match
+      case None => IO.pure(changed)
+      case Some(source) => source.available.flatMap { available =>
+        if !available then IO.pure(Left(AppError.SourceMissing(source.path)))
+        else Scanner.resolveRel(meta, record.rel).flatMap {
+          case None => IO.pure(changed)
+          case Some(path) => IO.blocking {
+            if Files.notExists(path) || Files.isDirectory(path) then Right(record) else changed
+          }
+        }
+      }
 
-  def backup(meta: StorageMeta, key: Option[String], cfg: Config, plan: ScanPlan,
-             comment: Option[String]): Either[AppError, (StorageMeta, BackupResult)] =
-    if cfg.maximumVersionsPerFile < 1 then Left(AppError.InvalidConfig("Максимальное количество версий меньше единицы"))
-    else keyFor(meta, key).flatMap { actualKey =>
-      val changedFiles = plan.report.changed.map { case (_, file) => file }
-      val files = plan.report.newFiles ++ changedFiles
-      val added = ArrayBuffer.empty[String]
-      val modified = ArrayBuffer.empty[String]
-      val deleted = ArrayBuffer.empty[String]
-      val problems = ArrayBuffer.empty[AppError]
-      for problem <- plan.problems do problems += problem
-      val failedSources = ArrayBuffer.empty[Int]
-      // Начинаем со старого снимка: пропущенный файл сохраняет прежнюю копию.
-      val previousSnapshot = meta.lastVersion.map(version => version.snapshot)
-      var snapshot = previousSnapshot.getOrElse(Map.empty[String, FileRef])
+  private case class Changes(
+      saved: List[WalkedFile],
+      blobs: Map[String, Array[Byte]],
+      deleted: List[String],
+      failures: List[(String, AppError)]
+  )
+
+  private def readChanges(meta: StorageMeta, cfg: Config, plan: ScanPlan): IO[Changes] =
+    // У каждого запуска свои результаты. Содержимое с одним хешем хранится один раз.
+    IO.defer {
+      val saved = ListBuffer.empty[WalkedFile]
       var blobs = Map.empty[String, Array[Byte]]
-      var bytes = 0L
+      val deleted = ListBuffer.empty[String]
+      val failures = ListBuffer.empty[(String, AppError)]
+      val actions = ListBuffer.empty[IO[Unit]]
 
-      def markFailedSource(rel: String): Unit =
-        val sourceIndex = Scanner.sourceIndexOf(rel)
-        sourceIndex match
-          case Some(index) => failedSources += index
-          case None => ()
-
+      val files = ListBuffer.from(plan.report.newFiles)
+      for (oldFile, currentFile) <- plan.report.changed do files += currentFile
       for file <- files do
-        readSource(meta, cfg, file) match
-          case Right(content) =>
-            val ref = FileRef(hash = Some(file.hash), size = file.size)
-            snapshot = snapshot.updated(file.rel, ref)
-            blobs = blobs.updated(file.hash, content)
-            bytes += file.size
-            val isNew = plan.report.newFiles.exists(planned => planned.rel == file.rel)
-            if isNew then added += file.rel
-            else modified += file.rel
-          case Left(error) =>
-            problems += error
-            markFailedSource(file.rel)
+        val read: IO[Unit] = readSource(meta, cfg, file).map {
+          case Left(error) => failures += ((file.rel, error))
+          case Right(bytes) =>
+            saved += file
+            blobs = blobs.updated(file.hash, bytes)
+        }
+        actions += read
 
       for record <- plan.report.deleted do
-        checkDeletion(meta, record) match
-          case Right(value) =>
-            snapshot = snapshot.updated(value.rel, FileRef(hash = None, size = 0L))
-            deleted += value.rel
-          case Left(error) =>
-            problems += error
-            markFailedSource(record.rel)
-
-      val renamed = ArrayBuffer.empty[(String, String)]
-      for (old, fresh) <- plan.report.renamed do
-        val oldWasDeleted = deleted.contains(old.rel)
-        val newWasSaved = added.contains(fresh.rel)
-        if oldWasDeleted then
-          if newWasSaved then renamed += ((old.rel, fresh.rel))
-      val timestamp = now()
-      val number = meta.lastVersion.map(version => version.number + 1).getOrElse(1)
-      val status = if problems.isEmpty then "success" else "partial"
-      val version = VersionInfo(
-        number = number,
-        timestamp = timestamp,
-        comment = comment,
-        result = status,
-        added = added.toList,
-        modified = modified.toList,
-        deleted = deleted.toList,
-        renamed = renamed.toList,
-        bytes = bytes,
-        snapshot = snapshot
-      )
-
-      val updatedSources = meta.sources.zipWithIndex.map { case (source, index) =>
-        var successful = plan.scannedSources.contains(index)
-        if failedSources.contains(index) then successful = false
-        if !source.available then successful = false
-        if successful then
-          source.copy(lastBackup = Some(timestamp))
-        else source
-      }
-      val history = ArrayBuffer.empty[VersionInfo]
-      for savedVersion <- meta.versions do history += savedVersion
-      history += version
-      val next = meta.copy(versions = history.toList, sources = updatedSources)
-      val updated = retain(next, cfg.maximumVersionsPerFile)
-      if Files.notExists(meta.containerPath) then Left(AppError.FileMissing(meta.containerPath.toString))
-      else
-        val writeResult = ContainerFile.write(updated, blobs, actualKey, replacing = true)
-        writeResult.map { writeCompleted =>
-          val result = BackupResult(
-            version = version,
-            added = added.size,
-            updated = modified.size,
-            deleted = deleted.size,
-            skipped = problems.size,
-            bytes = bytes,
-            problems = problems.toList
-          )
-          (updated, result)
+        val check: IO[Unit] = checkDeletion(meta, record).map {
+          case Left(error) => failures += ((record.rel, error))
+          case Right(_) => deleted += record.rel
         }
+        actions += check
+
+      actions.toList.sequence_.map { _ =>
+        Changes(saved.toList, blobs, deleted.toList, failures.toList)
+      }
     }
 
-  private def plainBlob(zip: ZipFile, hash: String, key: Option[String]): Either[AppError, Array[Byte]] =
-    val storedResult = ContainerFile.entryBytes(zip, ContainerFile.BlobPrefix + hash)
-    val decodedResult = storedResult.flatMap { stored =>
-      key match
-        case None => Right(stored)
-        case Some(value) => Crypto.decrypt(value, stored)
-    }
-    val checkedResult = decodedResult.flatMap { bytes =>
-      val algorithm = if hash.length == 32 then "MD5" else "SHA-256"
-      val hashResult = Crypto.hash(algorithm, bytes)
-      hashResult.flatMap { actual =>
+  private def summarize(meta: StorageMeta, plan: ScanPlan, changes: Changes,
+                        comment: Option[String], timestamp: String): BackupResult =
+    // Неудачная попытка чтения не должна стереть прежнюю копию.
+    var snapshot = Map.empty[String, FileRef]
+    var number = 1
+    meta.lastVersion match
+      case None => ()
+      case Some(previous) =>
+        snapshot = previous.snapshot
+        number = previous.number + 1
+
+    var newPaths = Set.empty[String]
+    for file <- plan.report.newFiles do newPaths += file.rel
+    val added = ListBuffer.empty[String]
+    val modified = ListBuffer.empty[String]
+    var totalBytes = 0L
+    for file <- changes.saved do
+      snapshot = snapshot.updated(file.rel, FileRef(Some(file.hash), file.size))
+      if newPaths.contains(file.rel) then added += file.rel else modified += file.rel
+      totalBytes += file.size
+
+    for path <- changes.deleted do snapshot = snapshot.updated(path, FileRef(None, 0L))
+    val renamed = ListBuffer.empty[(String, String)]
+    for (oldFile, newFile) <- plan.report.renamed do
+      if changes.deleted.contains(oldFile.rel) && added.contains(newFile.rel) then
+        renamed += ((oldFile.rel, newFile.rel))
+
+    val problems = ListBuffer.from(plan.problems)
+    for (path, error) <- changes.failures do problems += error
+
+    val version = VersionInfo(
+      number = number, timestamp = timestamp, comment = comment,
+      result = if problems.isEmpty then "success" else "partial",
+      added = added.toList, modified = modified.toList, deleted = changes.deleted,
+      renamed = renamed.toList, bytes = totalBytes, snapshot = snapshot
+    )
+    BackupResult(version, added.size, modified.size, changes.deleted.size, problems.size, totalBytes, problems.toList)
+
+  private def updateSourceDates(meta: StorageMeta, plan: ScanPlan, changes: Changes,
+                                timestamp: String): IO[List[Source]] =
+    var failedSources = Set.empty[Int]
+    for (path, error) <- changes.failures do
+      Scanner.sourceIndexOf(path) match
+        case Some(index) => failedSources += index
+        case None => ()
+
+    val actions = ListBuffer.empty[IO[Source]]
+    for (source, index) <- meta.sources.zipWithIndex do
+      if plan.scannedSources.contains(index) && !failedSources.contains(index) then
+        val update = source.available.map { available =>
+          if available then source.copy(lastBackup = Some(timestamp)) else source
+        }
+        actions += update
+      else actions += IO.pure(source)
+    actions.toList.sequence
+
+  def backup(meta: StorageMeta, key: Option[String], cfg: Config, plan: ScanPlan,
+             comment: Option[String]): IO[Either[AppError, (StorageMeta, BackupResult)]] =
+    if cfg.maximumVersionsPerFile < 1 then
+      IO.pure(Left(AppError.InvalidConfig("Максимальное количество версий меньше единицы")))
+    else keyFor(meta, key) match
+      case Left(error) => IO.pure(Left(error))
+      case Right(actualKey) =>
+        for
+          changes <- readChanges(meta, cfg, plan)
+          timestamp <- now()
+          sources <- updateSourceDates(meta, plan, changes, timestamp)
+          result = summarize(meta, plan, changes, comment, timestamp)
+          next = meta.copy(versions = meta.versions :+ result.version, sources = sources)
+          updated = retain(next, cfg.maximumVersionsPerFile)
+          missing <- IO.blocking(Files.notExists(meta.containerPath))
+          written <- if missing then IO.pure(Left(AppError.FileMissing(meta.containerPath.toString)))
+                     else ContainerFile.write(updated, changes.blobs, actualKey, replacing = true)
+        yield written.map(_ => (updated, result))
+
+  private def checkBytes(stored: Array[Byte], hash: String, key: Option[String]): Either[AppError, Array[Byte]] =
+    var bytes = stored
+    key match
+      case None => ()
+      case Some(value) =>
+        Crypto.decrypt(value, stored) match
+          case Left(error) => return Left(error)
+          case Right(decrypted) => bytes = decrypted
+
+    val algorithm = if hash.length == 32 then "MD5" else "SHA-256"
+    Crypto.hash(algorithm, bytes) match
+      case Left(error) => Left(error)
+      case Right(actual) =>
         if actual == hash then Right(bytes)
         else Left(AppError.DamagedStorage(s"Повреждён блок $hash"))
-      }
+
+  private def plainBlob(zip: ZipFile, hash: String, key: Option[String]): IO[Either[AppError, Array[Byte]]] =
+    val name = ContainerFile.BlobPrefix + hash
+    ContainerFile.entryBytes(zip, name).map {
+      case Left(error) => Left(error)
+      case Right(stored) => checkBytes(stored, hash, key)
     }
-    checkedResult
 
   private def versionOf(meta: StorageMeta, number: Int): Either[AppError, VersionInfo] =
-    val version = meta.versions.find(version => version.number == number)
-    version match
-      case Some(value) => Right(value)
+    meta.versions.find(version => version.number == number) match
       case None => Left(AppError.VersionNotFound(number))
+      case Some(version) => Right(version)
 
-  // Ссылка — путь-перенаправление. Восстанавливать через неё нельзя.
-  private def containsLink(path: Path, root: Path): Boolean =
-    var current = path
-    var found = Files.isSymbolicLink(current)
-    while current != root && !found do
-      current = current.getParent
-      found = Files.isSymbolicLink(current)
-    found
+  private case class RestoreTarget(path: Path, exists: Boolean)
 
-  private def safeTarget(dest: Path, rel: String): Either[AppError, Path] =
-    try
+  private def inspectTarget(dest: Path, rel: String): IO[Either[AppError, RestoreTarget]] =
+    IO.blocking {
       val root = dest.toAbsolutePath.normalize
       val target = root.resolve(rel).normalize
-      var unsafe = false
-      if Scanner.sourceIndexOf(rel).isEmpty then unsafe = true
-      if !target.startsWith(root) then unsafe = true
-      if target == root then unsafe = true
-      if unsafe then
+      if Scanner.sourceIndexOf(rel).isEmpty || !target.startsWith(root) || target == root then
         Left(AppError.DamagedStorage(s"Путь выходит за каталог восстановления: $rel"))
-      else if containsLink(target, root) then
-        Left(AppError.DamagedStorage(s"В пути восстановления есть ссылка: $rel"))
-      else Right(target)
-    catch case NonFatal(_) => Left(AppError.InvalidPath("Не удалось получить путь восстановления: " + rel))
+      else
+        var current = target
+        while current != root && !Files.isSymbolicLink(current) do
+          current = current.getParent
+        if Files.isSymbolicLink(current) then Left(AppError.DamagedStorage(s"В пути восстановления есть ссылка: $rel"))
+        else Right(RestoreTarget(target, Files.exists(target)))
+    }.handleError(_ => Left(AppError.InvalidPath("Не удалось получить путь восстановления: " + rel)))
 
-  def restoreConflicts(meta: StorageMeta, number: Int, dest: Path): Either[AppError, List[String]] =
-    versionOf(meta, number).flatMap { version =>
-      val conflicts = ArrayBuffer.empty[String]
-      var problem: Option[AppError] = None
-      for (rel, ref) <- version.snapshot do
-        if ref.hash.nonEmpty && problem.isEmpty then
-          safeTarget(dest, rel) match
-            case Left(error) => problem = Some(error)
-            case Right(path) =>
-              if Files.exists(path) then conflicts += rel
-      problem match
-        case Some(error) => Left(error)
-        case None =>
-          val paths = conflicts.toList
-          Right(paths.sorted)
+  private def findConflicts(paths: List[String], dest: Path, found: List[String]): IO[Either[AppError, List[String]]] =
+    if paths.isEmpty then IO.pure(Right(found.sorted))
+    else
+      val path = paths.head
+      inspectTarget(dest, path).flatMap {
+        case Left(error) => IO.pure(Left(error))
+        case Right(target) =>
+          val conflicts = if target.exists then path :: found else found
+          findConflicts(paths.tail, dest, conflicts)
+      }
+
+  def restoreConflicts(meta: StorageMeta, number: Int, dest: Path): IO[Either[AppError, List[String]]] =
+    versionOf(meta, number) match
+      case Left(error) => IO.pure(Left(error))
+      case Right(version) =>
+        val paths = ListBuffer.empty[String]
+        for (path, file) <- version.snapshot do
+          if file.hash.nonEmpty then paths += path
+        findConflicts(paths.toList, dest, Nil)
+
+  private def writeRestoredFile(target: Path, bytes: Array[Byte], overwrite: Boolean): IO[Unit] =
+    IO.blocking {
+      Files.createDirectories(target.getParent)
+      val temp = Files.createTempFile(target.getParent, "restore-", ".tmp")
+      try
+        Files.write(temp, bytes)
+        if overwrite then Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+        else Files.move(temp, target)
+        ()
+      finally Files.deleteIfExists(temp)
     }
 
   private def restoreFile(zip: ZipFile, key: Option[String], dest: Path,
-                          rel: String, hash: String, overwrite: Boolean): Either[AppError, Boolean] =
-    safeTarget(dest, rel).flatMap { target =>
-      if Files.exists(target) && !overwrite then Right(false)
-      else plainBlob(zip, hash, key).flatMap { bytes =>
-        try
-          // Java API создаёт недостающие родительские каталоги файла.
-          Files.createDirectories(target.getParent)
-          val temp = Files.createTempFile(target.getParent, "restore-", ".tmp")
-          try
-            Files.write(temp, bytes)
-            if overwrite then Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
-            else Files.move(temp, target)
-            Right(true)
-          finally Files.deleteIfExists(temp)
-        catch case NonFatal(_) => Left(AppError.RestoreFailed(rel))
-      }
+                          rel: String, hash: String, overwrite: Boolean): IO[Either[AppError, Boolean]] =
+    inspectTarget(dest, rel).flatMap {
+      case Left(error) => IO.pure(Left(error))
+      case Right(target) if target.exists && !overwrite => IO.pure(Right(false))
+      case Right(target) =>
+        plainBlob(zip, hash, key).flatMap {
+          case Left(error) => IO.pure(Left(error))
+          case Right(bytes) =>
+            writeRestoredFile(target.path, bytes, overwrite).attempt.map {
+              case Right(_) => Right(true)
+              case Left(_) => Left(AppError.RestoreFailed(rel))
+            }
+        }
+    }
+
+  private def restoreVersion(zip: ZipFile, version: VersionInfo, key: Option[String], dest: Path,
+                             overwrite: List[String], skipExisting: Boolean): IO[RestoreResult] =
+    val actions = ListBuffer.empty[IO[Either[AppError, Boolean]]]
+    for path <- version.snapshot.keys.toList.sorted do
+      val file = version.snapshot(path)
+      file.hash match
+        case None => () // Файл был удалён до создания этой версии.
+        case Some(hash) =>
+          val replace = !skipExisting || overwrite.contains(path)
+          actions += restoreFile(zip, key, dest, path, hash, replace)
+
+    actions.toList.sequence.map { results =>
+      var restored = 0
+      var skipped = 0
+      val problems = ListBuffer.empty[AppError]
+      for result <- results do
+        result match
+          case Right(written) =>
+            if written then restored += 1 else skipped += 1
+          case Left(error) =>
+            skipped += 1
+            problems += error
+      RestoreResult(restored, skipped, problems.toList)
     }
 
   def restore(meta: StorageMeta, key: Option[String], versionNumber: Int,
               destDir: Path, overwrite: List[String] = Nil,
-              skipExisting: Boolean = true): Either[AppError, RestoreResult] =
-    keyFor(meta, key).flatMap { actualKey =>
-      versionOf(meta, versionNumber).flatMap { version =>
-        if !Files.isDirectory(destDir) then
-          Left(AppError.DestinationUnavailable(destDir.toString))
-        else
-          try
-            val zip = new ZipFile(meta.containerPath.toFile)
-            try
-              var restored = 0
-              var skipped = 0
-              val problems = ArrayBuffer.empty[AppError]
-              val entries = version.snapshot.toList
-              val files = entries.sortBy { case (rel, _) => rel }
-              for (rel, ref) <- files do
-                ref.hash match
-                  case None => ()
-                  case Some(hash) =>
-                    var replace = !skipExisting
-                    if overwrite.contains(rel) then replace = true
-                    restoreFile(zip, actualKey, destDir, rel, hash, replace) match
-                      case Right(true) => restored += 1
-                      case Right(false) => skipped += 1
-                      case Left(error) =>
-                        skipped += 1
-                        problems += error
-              Right(RestoreResult(restored = restored, skipped = skipped, problems = problems.toList))
-            finally zip.close()
-          catch case NonFatal(_) => Left(AppError.ReadFailed(meta.containerPath.toString))
+              skipExisting: Boolean = true): IO[Either[AppError, RestoreResult]] =
+    val actualKey = keyFor(meta, key) match
+      case Left(error) => return IO.pure(Left(error))
+      case Right(value) => value
+    val version = versionOf(meta, versionNumber) match
+      case Left(error) => return IO.pure(Left(error))
+      case Right(value) => value
+
+    IO.blocking(Files.isDirectory(destDir)).flatMap { available =>
+      if !available then IO.pure(Left(AppError.DestinationUnavailable(destDir.toString)))
+      else
+        val restoreFiles = ContainerFile.openZip(meta.containerPath).use { zip =>
+          restoreVersion(zip, version, actualKey, destDir, overwrite, skipExisting)
+        }
+        restoreFiles.attempt.map {
+          case Right(result) => Right(result)
+          case Left(_) => Left(AppError.ReadFailed(meta.containerPath.toString))
+        }
+    }
+
+  private def verifyArchive(zip: ZipFile, meta: StorageMeta, key: Option[String]): IO[VerifyResult] =
+    IO.defer {
+      var ok = 0
+      val damaged = ListBuffer.empty[String]
+      val missing = ListBuffer.empty[String]
+      val actions = ListBuffer.empty[IO[Unit]]
+      for hash <- ContainerFile.referencedHashes(meta) do
+        val name = ContainerFile.BlobPrefix + hash
+        val check: IO[Unit] = IO.blocking(zip.getEntry(name) == null).flatMap { absent =>
+          if absent then IO.delay { missing += hash; () }
+          else plainBlob(zip, hash, key).map {
+            case Left(error) => damaged += hash
+            case Right(bytes) => ok += 1
+          }
+        }
+        actions += check
+
+      actions.toList.sequence_.map { _ =>
+        VerifyResult(ok, damaged.toList, missing.toList)
       }
     }
 
-  def verify(meta: StorageMeta, key: Option[String]): Either[AppError, VerifyResult] =
-    keyFor(meta, key).flatMap { actualKey =>
-      try
-        val zip = new ZipFile(meta.containerPath.toFile)
-        try
-          val hashes = ArrayBuffer.empty[String]
-          for version <- meta.versions do
-            for file <- version.snapshot.values do
-              file.hash match
-                case Some(hash) =>
-                  if !hashes.contains(hash) then hashes += hash
-                case None => ()
-          var ok = 0
-          val missing = ArrayBuffer.empty[String]
-          val damaged = ArrayBuffer.empty[String]
-          for hash <- hashes do
-            val entry = Option(zip.getEntry(ContainerFile.BlobPrefix + hash))
-            if entry.isEmpty then missing += hash
-            else plainBlob(zip, hash, actualKey) match
-              case Right(_) => ok += 1
-              case Left(_) => damaged += hash
-          Right(VerifyResult(ok = ok, damaged = damaged.toList, missing = missing.toList))
-        finally zip.close()
-      catch case NonFatal(_) => Left(AppError.ReadFailed(meta.containerPath.toString))
-    }
+  def verify(meta: StorageMeta, key: Option[String]): IO[Either[AppError, VerifyResult]] =
+    keyFor(meta, key) match
+      case Left(error) => IO.pure(Left(error))
+      case Right(actualKey) =>
+        val checkAll = ContainerFile.openZip(meta.containerPath).use { zip =>
+          verifyArchive(zip, meta, actualKey)
+        }
+        checkAll.attempt.map {
+          case Left(_) => Left(AppError.ReadFailed(meta.containerPath.toString))
+          case Right(result) => Right(result)
+        }

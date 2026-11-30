@@ -1,6 +1,7 @@
 package backup
 
 enum AppError(val message: String):
+  case InternalError extends AppError("Внутренняя ошибка приложения.")
   case UnknownCommand extends AppError("Такого пункта или команды нет. Введите номер из главного меню, например 1.")
   case InvalidInput(reason: String) extends AppError(s"Некорректный ввод: $reason")
   case NoStorage extends AppError("Сначала создайте или откройте хранилище.")
